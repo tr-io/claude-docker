@@ -1,0 +1,567 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="claude-docker"
+
+DEFAULT_BASE_IMAGE="claude-code-yolo"
+DEFAULT_TAG_BASE="base"
+DEFAULT_TAG_PY="python"
+DEFAULT_TAG_GO="go"
+DEFAULT_TAG_FULL="full"
+
+DEFAULT_CONFIG_DIR="${HOME}/.config/claude-docker"
+DEFAULT_DOCKERFILE="${DEFAULT_CONFIG_DIR}/Dockerfile"
+
+DEFAULT_CLAUDE_DIR="${HOME}/.claude"
+DEFAULT_CLAUDE_JSON="${HOME}/.claude.json"
+DEFAULT_CLAUDE_JSON_BAK="${HOME}/.claude.json.backup"
+
+# -----------------------------
+# Logging / UX
+# -----------------------------
+VERBOSE=0
+QUIET=0
+DRY_RUN=0
+NO_COLOR=0
+
+is_tty() { [[ -t 1 ]]; }
+
+if is_tty; then
+  RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; BLU=$'\033[34m'; DIM=$'\033[2m'; RST=$'\033[0m'
+else
+  RED=""; GRN=""; YLW=""; BLU=""; DIM=""; RST=""
+fi
+
+ts() { date +"%Y-%m-%d %H:%M:%S"; }
+
+log() {
+  [[ "$QUIET" -eq 1 ]] && return 0
+  echo "${DIM}[$(ts)]${RST} ${BLU}[${APP_NAME}]${RST} $*"
+}
+
+warn() {
+  [[ "$QUIET" -eq 1 ]] && return 0
+  echo "${DIM}[$(ts)]${RST} ${YLW}[${APP_NAME}]${RST} $*" >&2
+}
+
+err() {
+  echo "${DIM}[$(ts)]${RST} ${RED}[${APP_NAME}]${RST} $*" >&2
+}
+
+dbg() {
+  [[ "$VERBOSE" -eq 1 ]] || return 0
+  log "${DIM}$*${RST}"
+}
+
+run_cmd() {
+  if [[ "$VERBOSE" -eq 1 || "$DRY_RUN" -eq 1 ]]; then
+    log "CMD: $*"
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  "$@"
+}
+
+# -----------------------------
+# Helpers
+# -----------------------------
+usage() {
+  cat <<USAGE
+${APP_NAME} - run Claude Code in a Docker container with persistent host auth/settings
+
+Usage:
+  ${APP_NAME} install [--prefix DIR] [--base-image NAME] [--dockerfile PATH] [--build-profiles base,python,go,full]
+  ${APP_NAME} uninstall [--prefix DIR]
+  ${APP_NAME} run [--cmd "COMMAND"] [--yolo] [--profile base|python|go|full|auto] [--base-image NAME] [--name NAME] [--no-bak]
+  ${APP_NAME} rebuild-image [--profile base|python|go|full] [--base-image NAME] [--dockerfile PATH]
+  ${APP_NAME} init-devcontainer [--profile base|python|go|full|auto] [--base-image NAME] [--gitignore]
+  ${APP_NAME} help
+
+Global flags:
+  --verbose       More logs
+  --quiet         Minimal logs
+  --dry-run       Print actions/commands without executing
+  --no-color      Disable colored output
+
+Defaults:
+  Base image name: ${DEFAULT_BASE_IMAGE}
+  Profiles/tags:   base, python, go, full  (tags appended to base image name)
+  Dockerfile:      ${DEFAULT_DOCKERFILE}
+  Claude mounts:   ~/.claude, ~/.claude.json, ~/.claude.json.backup (if present)
+
+Examples:
+  ${APP_NAME} install
+  ${APP_NAME} run --yolo
+  ${APP_NAME} run --profile python --yolo
+  ${APP_NAME} rebuild-image --profile full
+  ${APP_NAME} init-devcontainer --profile auto --gitignore
+USAGE
+}
+
+repo_root_or_pwd() {
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    git rev-parse --show-toplevel
+  else
+    pwd
+  fi
+}
+
+choose_prefix() {
+  if [[ -w "/usr/local/bin" ]]; then
+    echo "/usr/local/bin"
+  elif [[ -w "/opt/homebrew/bin" ]]; then
+    echo "/opt/homebrew/bin"
+  else
+    echo "${HOME}/bin"
+  fi
+}
+
+ensure_path_hint() {
+  local prefix="$1"
+  if [[ "$prefix" == "${HOME}/bin" ]]; then
+    if ! echo "$PATH" | tr ':' '\n' | grep -qx "${HOME}/bin"; then
+      warn "PATH does not include \$HOME/bin"
+      warn "Add this to your shell rc (e.g. ~/.zshrc):"
+      warn "  export PATH=\"\$HOME/bin:\$PATH\""
+    fi
+  fi
+}
+
+require_claude_files() {
+  local claude_dir="$1"
+  local claude_json="$2"
+
+  log "Checking Claude state on host"
+  dbg "CLAUDE_DIR:  ${claude_dir}"
+  dbg "CLAUDE_JSON: ${claude_json}"
+
+  [[ -d "$claude_dir" ]] || { err "Missing Claude dir: $claude_dir"; exit 1; }
+  [[ -f "$claude_json" ]] || { err "Missing Claude settings file: $claude_json"; exit 1; }
+
+  log "Claude state found"
+}
+
+# Detect language needs from repo content
+detect_profile() {
+  local repo="$1"
+
+  local needs_py=0
+  local needs_go=0
+
+  # Python signals
+  [[ -f "$repo/pyproject.toml" ]] && needs_py=1
+  [[ -f "$repo/requirements.txt" ]] && needs_py=1
+  [[ -f "$repo/requirements-dev.txt" ]] && needs_py=1
+  [[ -f "$repo/Pipfile" ]] && needs_py=1
+  [[ -f "$repo/poetry.lock" ]] && needs_py=1
+  [[ -f "$repo/setup.py" ]] && needs_py=1
+
+  # Go signals
+  [[ -f "$repo/go.mod" ]] && needs_go=1
+
+  if [[ "$needs_py" -eq 1 && "$needs_go" -eq 1 ]]; then
+    echo "full"
+  elif [[ "$needs_py" -eq 1 ]]; then
+    echo "python"
+  elif [[ "$needs_go" -eq 1 ]]; then
+    echo "go"
+  else
+    echo "base"
+  fi
+}
+
+# Generate a Dockerfile with optional toolchains based on profile
+write_global_dockerfile_for_profile() {
+  local profile="$1"
+  local dockerfile_path="$2"
+
+  log "Writing Dockerfile for profile '${profile}' → ${dockerfile_path}"
+  run_cmd mkdir -p "$(dirname "$dockerfile_path")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+
+  # Base packages always
+  local extra_apt=""
+  case "$profile" in
+    base)
+      extra_apt=""
+      ;;
+    python)
+      extra_apt="python3 python3-venv python3-pip"
+      ;;
+    go)
+      extra_apt="golang"
+      ;;
+    full)
+      extra_apt="python3 python3-venv python3-pip golang"
+      ;;
+    *)
+      err "Unknown profile for Dockerfile: $profile"
+      exit 1
+      ;;
+  esac
+
+  cat > "$dockerfile_path" <<DOCKERFILE
+FROM node:20-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+    git openssh-client ca-certificates bash \\
+    ${extra_apt} \\
+  && rm -rf /var/lib/apt/lists/*
+
+# Claude Code CLI (adjust if your package name differs)
+RUN npm i -g @anthropic-ai/claude-code
+
+# Use existing node user (UID 1000) to avoid UID/GID conflicts
+RUN mkdir -p /home/node/.claude /home/node/.config \\
+  && chown -R node:node /home/node
+
+USER node
+WORKDIR /workspaces
+CMD ["bash"]
+DOCKERFILE
+}
+
+image_name_for_profile() {
+  local base_image="$1"
+  local profile="$2"
+  echo "${base_image}:${profile}"
+}
+
+ensure_image_built() {
+  local base_image="$1"
+  local profile="$2"
+  local dockerfile_path="$3"
+
+  local image
+  image="$(image_name_for_profile "$base_image" "$profile")"
+
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    log "Image exists: ${image}"
+    echo "$image"
+    return 0
+  fi
+
+  warn "Image missing: ${image} (will build)"
+  write_global_dockerfile_for_profile "$profile" "$dockerfile_path"
+
+  log "Building image '${image}'"
+  run_cmd docker build -t "$image" -f "$dockerfile_path" "$(dirname "$dockerfile_path")"
+  log "Image build complete: ${image}"
+
+  echo "$image"
+}
+
+# -----------------------------
+# Subcommands
+# -----------------------------
+cmd_install() {
+  local prefix=""
+  local base_image="$DEFAULT_BASE_IMAGE"
+  local dockerfile="$DEFAULT_DOCKERFILE"
+  local build_profiles="base" # default; can expand
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix) prefix="$2"; shift 2 ;;
+      --base-image) base_image="$2"; shift 2 ;;
+      --dockerfile) dockerfile="$2"; shift 2 ;;
+      --build-profiles) build_profiles="$2"; shift 2 ;;
+      *) err "Unknown arg: $1"; usage; exit 1 ;;
+    esac
+  done
+
+  [[ -n "$prefix" ]] || prefix="$(choose_prefix)"
+
+  log "Install starting"
+  log "Install prefix: ${prefix}"
+  log "Base image:     ${base_image}"
+  log "Dockerfile:     ${dockerfile}"
+  log "Build profiles: ${build_profiles}"
+
+  run_cmd mkdir -p "$prefix"
+  local target="${prefix}/${APP_NAME}"
+
+  log "Copying script → ${target}"
+  run_cmd cp "$0" "$target"
+  run_cmd chmod +x "$target"
+
+  ensure_path_hint "$prefix"
+
+  # Build requested profiles now (optional)
+  IFS=',' read -r -a profiles_arr <<<"$build_profiles"
+  for p in "${profiles_arr[@]}"; do
+    p="$(echo "$p" | xargs)"
+    [[ -z "$p" ]] && continue
+    ensure_image_built "$base_image" "$p" "$dockerfile" >/dev/null
+  done
+
+  log "Install complete"
+  log "Try: ${APP_NAME} run --yolo"
+}
+
+cmd_uninstall() {
+  local prefix=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix) prefix="$2"; shift 2 ;;
+      *) err "Unknown arg: $1"; usage; exit 1 ;;
+    esac
+  done
+
+  [[ -n "$prefix" ]] || prefix="$(choose_prefix)"
+  local target="${prefix}/${APP_NAME}"
+
+  log "Uninstall starting"
+  log "Target: ${target}"
+
+  if [[ -f "$target" ]]; then
+    run_cmd rm -f "$target"
+    log "Removed executable"
+  else
+    warn "Executable not found at ${target}"
+  fi
+
+  if [[ -d "$DEFAULT_CONFIG_DIR" ]]; then
+    warn "Global config dir still present: ${DEFAULT_CONFIG_DIR}"
+    warn "Remove it manually if desired:"
+    warn "  rm -rf '${DEFAULT_CONFIG_DIR}'"
+  fi
+
+  log "Uninstall complete"
+}
+
+cmd_rebuild_image() {
+  local base_image="$DEFAULT_BASE_IMAGE"
+  local dockerfile="$DEFAULT_DOCKERFILE"
+  local profile="base"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base-image) base_image="$2"; shift 2 ;;
+      --dockerfile) dockerfile="$2"; shift 2 ;;
+      --profile) profile="$2"; shift 2 ;;
+      *) err "Unknown arg: $1"; usage; exit 1 ;;
+    esac
+  done
+
+  log "Rebuild-image starting"
+  log "Base image: ${base_image}"
+  log "Profile:    ${profile}"
+  log "Dockerfile: ${dockerfile}"
+
+  write_global_dockerfile_for_profile "$profile" "$dockerfile"
+  local image
+  image="$(image_name_for_profile "$base_image" "$profile")"
+  run_cmd docker build -t "$image" -f "$dockerfile" "$(dirname "$dockerfile")"
+  log "Rebuilt image: ${image}"
+}
+
+cmd_run() {
+  local base_image="$DEFAULT_BASE_IMAGE"
+  local profile="auto"
+  local cmd="bash"
+  local yolo=0
+  local name=""
+  local no_bak=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base-image) base_image="$2"; shift 2 ;;
+      --profile) profile="$2"; shift 2 ;;
+      --cmd) cmd="$2"; shift 2 ;;
+      --yolo) yolo=1; shift ;;
+      --name) name="$2"; shift 2 ;;
+      --no-bak) no_bak=1; shift ;;
+      *) err "Unknown arg: $1"; usage; exit 1 ;;
+    esac
+  done
+
+  local repo; repo="$(repo_root_or_pwd)"
+  log "Run starting"
+  log "Repo: ${repo}"
+
+  if [[ "$profile" == "auto" ]]; then
+    profile="$(detect_profile "$repo")"
+    log "Auto-detected profile: ${profile}"
+  else
+    log "Requested profile: ${profile}"
+  fi
+
+  if [[ "$yolo" -eq 1 ]]; then
+    cmd="claude --dangerously-skip-permissions"
+    log "Using --yolo (cmd='${cmd}')"
+  else
+    dbg "Command in container: ${cmd}"
+  fi
+
+  [[ -n "$name" ]] || name="claude-$(basename "$repo")"
+  log "Container name: ${name}"
+
+  local claude_dir="${CLAUDE_DIR:-$DEFAULT_CLAUDE_DIR}"
+  local claude_json="${CLAUDE_JSON:-$DEFAULT_CLAUDE_JSON}"
+  local claude_json_bak="${CLAUDE_JSON_BAK:-$DEFAULT_CLAUDE_JSON_BAK}"
+
+  require_claude_files "$claude_dir" "$claude_json"
+
+  # Ensure the right image exists (build on demand)
+  local image
+  image="$(ensure_image_built "$base_image" "$profile" "$DEFAULT_DOCKERFILE")"
+  log "Using image: ${image}"
+
+  local bak_mount=()
+  if [[ "$no_bak" -eq 0 && -f "$claude_json_bak" ]]; then
+    bak_mount+=( -v "$claude_json_bak:/home/node/.claude.json.backup" )
+  fi
+
+  log "Mounts:"
+  log "  ${repo} -> /repo"
+  log "  ${claude_dir} -> /home/node/.claude"
+  log "  ${claude_json} -> /home/node/.claude.json"
+  if [[ "${#bak_mount[@]}" -gt 0 ]]; then
+    log "  ${claude_json_bak} -> /home/node/.claude.json.backup"
+  fi
+
+  local -a args=(
+    docker run --rm -it
+    --name "$name"
+    -w /repo
+    -v "$repo:/repo"
+    -v "$claude_dir:/home/node/.claude"
+    -v "$claude_json:/home/node/.claude.json"
+    "${bak_mount[@]}"
+    -e HOME=/home/node
+    "$image"
+    bash -lc "$cmd"
+  )
+
+  log "Launching container"
+  run_cmd "${args[@]}"
+}
+
+cmd_init_devcontainer() {
+  local base_image="$DEFAULT_BASE_IMAGE"
+  local profile="auto"
+  local gitignore=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base-image) base_image="$2"; shift 2 ;;
+      --profile) profile="$2"; shift 2 ;;
+      --gitignore) gitignore=1; shift ;;
+      *) err "Unknown arg: $1"; usage; exit 1 ;;
+    esac
+  done
+
+  local repo; repo="$(repo_root_or_pwd)"
+  log "Init-devcontainer starting"
+  log "Repo: ${repo}"
+
+  if [[ "$profile" == "auto" ]]; then
+    profile="$(detect_profile "$repo")"
+    log "Auto-detected profile: ${profile}"
+  else
+    log "Requested profile: ${profile}"
+  fi
+
+  local image
+  image="$(ensure_image_built "$base_image" "$profile" "$DEFAULT_DOCKERFILE")"
+  log "Using image: ${image}"
+
+  run_cmd mkdir -p "$repo/.devcontainer"
+  local dc="$repo/.devcontainer/devcontainer.json"
+  log "Writing ${dc}"
+
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    cat > "$dc" <<JSON
+{
+  "name": "Claude YOLO Dev (${profile})",
+  "image": "${image}",
+  "workspaceFolder": "/workspaces/\${localWorkspaceFolderBasename}",
+  "remoteUser": "node",
+  "mounts": [
+    "source=${localEnv:HOME}/.claude,target=/home/node/.claude,type=bind,consistency=cached",
+    "source=${localEnv:HOME}/.claude.json,target=/home/node/.claude.json,type=bind,consistency=cached"
+  ],
+  "postCreateCommand": "claude --version && python3 --version 2>/dev/null || true && go version 2>/dev/null || true",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "esbenp.prettier-vscode",
+        "dbaeumer.vscode-eslint"
+      ],
+      "settings": {
+        "editor.formatOnSave": true
+      }
+    }
+  }
+}
+JSON
+  fi
+
+  if [[ "$gitignore" -eq 1 ]]; then
+    local exclude="$repo/.git/info/exclude"
+    if [[ -d "$repo/.git" ]]; then
+      log "Adding .devcontainer/ to local git exclude (${exclude})"
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        touch "$exclude"
+        if ! grep -qxF ".devcontainer/" "$exclude"; then
+          echo ".devcontainer/" >> "$exclude"
+        fi
+      fi
+    else
+      warn "Not a git repo; skipping --gitignore"
+    fi
+  fi
+
+  log "Init-devcontainer complete"
+  log "VS Code → Dev Containers: Reopen in Container"
+}
+
+# -----------------------------
+# Global flag parsing
+# -----------------------------
+parse_global_flags() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --verbose) VERBOSE=1; shift ;;
+      --quiet) QUIET=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --no-color)
+        NO_COLOR=1
+        RED=""; GRN=""; YLW=""; BLU=""; DIM=""; RST=""
+        shift
+        ;;
+      --help|-h) usage; exit 0 ;;
+      *) break ;;
+    esac
+  done
+  echo "$@"
+}
+
+main() {
+  # shellcheck disable=SC2207
+  set -- $(parse_global_flags "$@")
+
+  local sub="${1:-help}"
+  shift || true
+
+  case "$sub" in
+    install) cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    run) cmd_run "$@" ;;
+    rebuild-image) cmd_rebuild_image "$@" ;;
+    init-devcontainer) cmd_init_devcontainer "$@" ;;
+    help|-h|--help) usage ;;
+    *)
+      err "Unknown subcommand: $sub"
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
